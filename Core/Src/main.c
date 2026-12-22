@@ -53,6 +53,10 @@
 
 #define SENSOR_ACTIVE_LOW              0U
 
+/* 90-degree corner / T-junction: outside wheel forward, inside wheel reverse. */
+#define TURN_DUTY                     85.0f
+#define TURN_REVERSE_DUTY             80.0f
+
 /* Soft rolling-arc recovery when the line slips off the outer edge. */
 #define RECOVERY_OUTSIDE_DUTY         75.0f
 #define RECOVERY_INSIDE_DUTY          15.0f
@@ -196,7 +200,13 @@ int main(void)
       junction = junction_step(junction, sensors, now,
                                (left_encoder_count + right_encoder_count) / 2U);
 
-      if ((junction.state == JUNCTION_CROSSING) ||
+      /* While confirming a single half-black arm on a valid line, keep carving
+       * smoothly so ~60-degree bends do not pause straight before turning. */
+      bool single_arm_curve = (junction.state == JUNCTION_CROSSING) &&
+          ((junction.left_samples == 0U) || (junction.right_samples == 0U)) &&
+          line_valid;
+
+      if (((junction.state == JUNCTION_CROSSING) && !single_arm_curve) ||
           (junction.state == JUNCTION_TURN_LEFT) ||
           (junction.state == JUNCTION_TURN_RIGHT)) {
         if (junction.state == JUNCTION_CROSSING) {
@@ -208,8 +218,11 @@ int main(void)
           set_motor_duty(left_duty, right_duty);
         } else {
           bool turning_left = junction.state == JUNCTION_TURN_LEFT;
-          left_duty = turning_left ? RECOVERY_INSIDE_DUTY : RECOVERY_OUTSIDE_DUTY;
-          right_duty = turning_left ? RECOVERY_OUTSIDE_DUTY : RECOVERY_INSIDE_DUTY;
+          bool corner = junction.turn_min_counts > 0U;
+          float outside = corner ? TURN_DUTY : RECOVERY_OUTSIDE_DUTY;
+          float inside = corner ? -TURN_REVERSE_DUTY : RECOVERY_INSIDE_DUTY;
+          left_duty = turning_left ? inside : outside;
+          right_duty = turning_left ? outside : inside;
           set_motor_duty(left_duty, right_duty);
         }
         last_drive_ms = now;
