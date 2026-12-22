@@ -5,48 +5,36 @@
 #include <stdint.h>
 
 /*
- * Junction logic for 90-degree corners and grid crossings.
+ * Crossing and line-recovery state machine.
  * No HAL calls in here, so it also builds and runs on a PC (see Tests/).
  *
- *   Array sees                Action
- *   left half black           reverse the left wheel and turn left
- *   right half black          reverse the right wheel and turn right
- *   both halves black         straight on if the line continues (grid, +),
- *                             otherwise turn towards JUNCTION_T_TURN
- *
- * If the line slips off one side of the array, the robot swings towards that
- * side until it is back. This also finishes a corner that was cut short.
+ *   Array sees                     Action
+ *   both halves black (>=3 each)   drive straight until line_ahead resumes,
+ *                                  or stop if no line reappears
+ *   single-half curve              stay in JUNCTION_FOLLOW for smooth carving
+ *   all white after edge bias      roll-arc recover toward last_side until the
+ *                                  line re-enters S2..S4 (left) or S5..S7 (right)
  */
 
 /* ---- Tune these on the robot -------------------------------------------- */
 
-/* Samples (10 ms each) with only one half black before turning. Long enough to
- * tell a corner from a full crossing reached at a slight angle. */
-#define JUNCTION_HALF_SAMPLES         5U
-
-/* Encoder counts to drive past a full black bar before deciding that there is
- * no line ahead (T-junction). */
+/* Encoder counts to drive past a crossing bar before stopping if no line
+ * appears ahead. */
 #define JUNCTION_ADVANCE_COUNTS       3U
-
-/* Turn taken at a T-junction: JUNCTION_TURN_LEFT or JUNCTION_TURN_RIGHT. */
-#define JUNCTION_T_TURN              JUNCTION_TURN_LEFT
 
 /* ---- Rarely need changing ----------------------------------------------- */
 
-#define JUNCTION_ARM_SAMPLES          2U  /* Samples that confirm a side arm. */
-#define JUNCTION_AHEAD_SAMPLES        5U  /* Samples that confirm a line ahead. */
+#define JUNCTION_AHEAD_SAMPLES        3U  /* Samples that confirm a line ahead. */
 #define JUNCTION_CROSSING_TIMEOUT_MS  1000U
-#define JUNCTION_TURN_MIN_COUNTS      6U    /* Ignore the line until a corner turn
-                                             * has turned this far. */
 #define JUNCTION_LOST_SAMPLES         2U    /* White samples that mean "line lost". */
 #define JUNCTION_SIDE_MEMORY_MS       500U  /* How long the exit side is trusted. */
 #define JUNCTION_TURN_TIMEOUT_MS      1500U
 
 typedef enum {
-  JUNCTION_FOLLOW = 0,   /* Normal PID line following. */
-  JUNCTION_CROSSING,     /* On or just past a bar: drive straight and decide. */
-  JUNCTION_TURN_LEFT,    /* Swing left until the new line is found. */
-  JUNCTION_TURN_RIGHT,   /* Swing right until the new line is found. */
+  JUNCTION_FOLLOW = 0,   /* Normal curve-carving PID line following. */
+  JUNCTION_CROSSING,     /* On or just past a crossing bar: drive straight. */
+  JUNCTION_TURN_LEFT,    /* Soft rolling-arc left recovery until line returns. */
+  JUNCTION_TURN_RIGHT,   /* Soft rolling-arc right recovery until line returns. */
   JUNCTION_STOPPED       /* Gave up: wait to be put back on a line. */
 } junction_state_t;
 
@@ -66,7 +54,7 @@ typedef struct {
   uint8_t lost_samples;
   uint32_t turn_start_travel;
   uint32_t turn_min_counts;
-  bool line_cleared;           /* The old line has left the centre sensors. */
+  bool line_cleared;           /* True once recovery starts from white. */
   junction_side_t last_side;   /* Side the line was last seen on. */
   uint32_t last_side_ms;
 } junction_t;
