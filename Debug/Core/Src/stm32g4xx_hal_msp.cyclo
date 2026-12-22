@@ -1,0 +1,6 @@
+../Core/Src/stm32g4xx_hal_msp.c:64:6:HAL_MspInit	1
+../Core/Src/stm32g4xx_hal_msp.c:91:6:HAL_UART_MspInit	5
+../Core/Src/stm32g4xx_hal_msp.c:172:6:HAL_UART_MspDeInit	3
+../Core/Src/stm32g4xx_hal_msp.c:219:6:HAL_TIM_PWM_MspInit	3
+../Core/Src/stm32g4xx_hal_msp.c:246:6:HAL_TIM_MspPostInit	3
+../Core/Src/stm32g4xx_hal_msp.c:298:6:HAL_TIM_PWM_MspDeInit	3

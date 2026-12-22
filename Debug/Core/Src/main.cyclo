@@ -1,0 +1,15 @@
+../Core/Src/main.c:117:5:main	8
+../Core/Src/main.c:306:6:SystemClock_Config	3
+../Core/Src/main.c:353:13:MX_LPUART1_UART_Init	5
+../Core/Src/main.c:400:13:MX_USART1_UART_Init	5
+../Core/Src/main.c:448:13:MX_TIM2_Init	4
+../Core/Src/main.c:497:13:MX_TIM3_Init	4
+../Core/Src/main.c:546:13:MX_GPIO_Init	1
+../Core/Src/main.c:611:6:HAL_GPIO_EXTI_Callback	3
+../Core/Src/main.c:620:14:clamp_float	3
+../Core/Src/main.c:627:13:read_ir_sensors	2
+../Core/Src/main.c:646:13:calculate_line_position	8
+../Core/Src/main.c:664:14:encoder_pid_update	4
+../Core/Src/main.c:685:13:set_motor_duty	3
+../Core/Src/main.c:707:13:telemetry_task	2
+../Core/Src/main.c:728:6:Error_Handler	1

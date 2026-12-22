@@ -1,0 +1,15 @@
+../Core/Src/main.c:117:5:main	64	static
+../Core/Src/main.c:306:6:SystemClock_Config	88	static
+../Core/Src/main.c:353:13:MX_LPUART1_UART_Init	8	static
+../Core/Src/main.c:400:13:MX_USART1_UART_Init	8	static
+../Core/Src/main.c:448:13:MX_TIM2_Init	48	static
+../Core/Src/main.c:497:13:MX_TIM3_Init	48	static
+../Core/Src/main.c:546:13:MX_GPIO_Init	48	static
+../Core/Src/main.c:611:6:HAL_GPIO_EXTI_Callback	16	static
+../Core/Src/main.c:620:14:clamp_float	24	static
+../Core/Src/main.c:627:13:read_ir_sensors	32	static
+../Core/Src/main.c:646:13:calculate_line_position	24	static
+../Core/Src/main.c:664:14:encoder_pid_update	48	static
+../Core/Src/main.c:685:13:set_motor_duty	16	static
+../Core/Src/main.c:707:13:telemetry_task	208	static
+../Core/Src/main.c:728:6:Error_Handler	4	static,ignoring_inline_asm
