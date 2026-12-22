@@ -63,11 +63,28 @@ int main(void)
          feed((rig_t){0}, "00001111", 1U, 1U), JUNCTION_CROSSING);
   expect("full array starts a crossing",
          feed((rig_t){0}, "11111111", 1U, 1U), JUNCTION_CROSSING);
+  expect("skewed bar 01111110 starts a crossing",
+         feed((rig_t){0}, "01111110", 1U, 1U), JUNCTION_CROSSING);
 
   expect("left corner", past_bar("11111000", "00000000"), JUNCTION_TURN_LEFT);
   expect("right corner", past_bar("00011111", "00000000"), JUNCTION_TURN_RIGHT);
   expect("T-junction", past_bar("11111111", "00000000"), JUNCTION_T_TURN);
   expect("grid crossing", past_bar("11111111", "00011000"), JUNCTION_FOLLOW);
+
+  /* Brief half-black curve that narrows back to a line returns smoothly. */
+  rig = feed((rig_t){0}, "11110000", 2U, 1U);
+  expect("brief half-black stays in confirmation", rig, JUNCTION_CROSSING);
+  rig = feed(rig, "01100000", JUNCTION_AHEAD_SAMPLES, 1U);
+  expect("curve narrowing back to line returns to follow", rig, JUNCTION_FOLLOW);
+
+  /* Skewed crossing with trailing wide edge exits cleanly to follow. */
+  rig = feed((rig_t){0}, "11111000", 2U, 1U);
+  rig = feed(rig, "11111110", 2U, 1U);
+  rig = feed(rig, "00111111", 2U, 1U);
+  rig = feed(rig, "00011111", 2U, 1U);
+  expect("skewed trailing crossing stays in crossing", rig, JUNCTION_CROSSING);
+  rig = feed(rig, "00011000", JUNCTION_AHEAD_SAMPLES, 1U);
+  expect("skewed trailing crossing returns to follow", rig, JUNCTION_FOLLOW);
 
   rig = feed((rig_t){0}, "11111000", JUNCTION_HALF_SAMPLES - 1U, 1U);
   expect("half black is confirmed first", rig, JUNCTION_CROSSING);
@@ -134,13 +151,15 @@ int main(void)
          JUNCTION_TURN_LEFT);
   expect("a single white sample is not a lost line",
          feed(rig, "00000000", 1U, 1U), JUNCTION_FOLLOW);
-  rig = feed(feed(rig, "00000000", 5U, 1U), "00110000", 1U, 1U);
-  expect("recovery ends as soon as the line is back", rig, JUNCTION_FOLLOW);
+  rig = feed(feed(rig, "00000000", 2U, 1U), "10000000", 1U, 1U);
+  expect("recovery stays active on outer edge S1", rig, JUNCTION_TURN_LEFT);
+  expect("left recovery ends as soon as S2..S4 see line",
+         feed(rig, "01000000", 1U, 1U), JUNCTION_FOLLOW);
   rig = feed(feed((rig_t){0}, "00011000", 5U, 1U), "00000011", 2U, 1U);
   expect("line lost on the right pivots right", feed(rig, "00000000", 2U, 1U),
          JUNCTION_TURN_RIGHT);
-  expect("right recovery ends as soon as the line is back",
-         feed(feed(rig, "00000000", 5U, 1U), "00001100", 1U, 1U),
+  expect("right recovery ends as soon as S5..S7 see line",
+         feed(feed(rig, "00000000", 2U, 1U), "00000010", 1U, 1U),
          JUNCTION_FOLLOW);
   rig = feed(rig, "00011000", 60U, 1U);
   expect("line that ends at the centre does not pivot",

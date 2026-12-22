@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "curve_control.h"
 #include "debug_uart.h"
 #include "junction.h"
 
@@ -50,25 +51,18 @@
 #define ENCODER_SAMPLE_PERIOD_MS      100U
 #define TELEMETRY_PERIOD_MS           100U
 
-#define BASE_DUTY                     85.0f
-#define MAX_DUTY                     100.0f
-#define CORRECTION_LIMIT               15.0f
 #define SENSOR_ACTIVE_LOW              0U
 
-/* 90-degree turn: outside wheel forward, inside wheel in reverse. Too much
- * reverse spins the robot before it reaches the new line. */
+/* 90-degree corner / T-junction: outside wheel forward, inside wheel reverse. */
 #define TURN_DUTY                     85.0f
 #define TURN_REVERSE_DUTY             80.0f
 
-/* Keep driving this long through a mixed sensor pattern before stopping. */
-#define MIXED_PATTERN_HOLD_MS         200U
+/* Soft rolling-arc recovery when the line slips off the outer edge. */
+#define RECOVERY_OUTSIDE_DUTY         75.0f
+#define RECOVERY_INSIDE_DUTY          15.0f
 
-/* Stable line-following PID values. */
-#define LINE_KP                         3.0f
-#define LINE_KI                         0.04f
-#define LINE_KD                         1.27f
-#define LINE_PID_INTEGRAL_LIMIT        10.0f
-#define LINE_D_FILTER                   0.08f
+/* Keep driving this long through a mixed sensor pattern before stopping. */
+#define MIXED_PATTERN_HOLD_MS         80U
 
 /* USER CODE END PD */
 
@@ -99,13 +93,9 @@ static void MX_LPUART1_UART_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
-static float clamp_float(float value, float minimum, float maximum);
 static void read_ir_sensors(uint8_t sensors[8]);
-static bool calculate_line_position(const uint8_t sensors[8], float *position);
-static float encoder_pid_update(float target, float feedback, float *integral,
-                                float *previous_error, uint32_t *last_ms);
+static float sample_dt_seconds(uint32_t now, uint32_t *last_ms);
 static void set_motor_duty(float left, float right);
-static void swing_turn(bool turning_left);
 static bool any_black(const uint8_t sensors[8]);
 static void set_wheel_direction(GPIO_TypeDef *forward_port, uint16_t forward_pin,
                                 GPIO_TypeDef *reverse_port, uint16_t reverse_pin,
@@ -184,14 +174,9 @@ int main(void)
     static uint32_t previous_right_count = 0U;
     static uint32_t left_pid_ms = 0U;
     static uint32_t right_pid_ms = 0U;
-    static float left_integral = 0.0f;
-    static float right_integral = 0.0f;
-    static float left_previous_error = 0.0f;
-    static float right_previous_error = 0.0f;
-    static float line_integral = 0.0f;
-    static float previous_line_error = 0.0f;
-    static float line_derivative_filtered = 0.0f;
-    static bool previous_line_error_valid = false;
+    static curve_encoder_state_t left_enc = {0};
+    static curve_encoder_state_t right_enc = {0};
+    static curve_pid_state_t line_pid = {0};
     static float line_position = 3.5f;
     static float line_error = 0.0f;
     static float left_feedback = 0.0f;
@@ -210,41 +195,41 @@ int main(void)
       last_control_ms = now;
       read_ir_sensors(sensors);
 
-      bool line_valid = calculate_line_position(sensors, &line_position);
+      bool line_valid = curve_line_position(sensors, &line_position);
 
       junction = junction_step(junction, sensors, now,
                                (left_encoder_count + right_encoder_count) / 2U);
 
-      if ((junction.state == JUNCTION_CROSSING) ||
+      /* While confirming a single half-black arm on a valid line, keep carving
+       * smoothly so ~60-degree bends do not pause straight before turning. */
+      bool single_arm_curve = (junction.state == JUNCTION_CROSSING) &&
+          ((junction.left_samples == 0U) || (junction.right_samples == 0U)) &&
+          line_valid;
+
+      if (((junction.state == JUNCTION_CROSSING) && !single_arm_curve) ||
           (junction.state == JUNCTION_TURN_LEFT) ||
           (junction.state == JUNCTION_TURN_RIGHT)) {
         if (junction.state == JUNCTION_CROSSING) {
           /* Straight on, keeping the last encoder trim for each wheel. */
-          left_duty = clamp_float(BASE_DUTY + left_encoder_correction,
-                                  0.0f, MAX_DUTY);
-          right_duty = clamp_float(BASE_DUTY + right_encoder_correction,
-                                   0.0f, MAX_DUTY);
+          left_duty = curve_clamp_float(CURVE_BASE_DUTY + left_encoder_correction,
+                                        0.0f, CURVE_MAX_DUTY);
+          right_duty = curve_clamp_float(CURVE_BASE_DUTY + right_encoder_correction,
+                                         0.0f, CURVE_MAX_DUTY);
           set_motor_duty(left_duty, right_duty);
         } else {
           bool turning_left = junction.state == JUNCTION_TURN_LEFT;
-          /* Only corner turns have a minimum turn; line recovery does not. */
           bool corner = junction.turn_min_counts > 0U;
-          float inside_duty = corner ? -TURN_REVERSE_DUTY : 0.0f;
-          left_duty = turning_left ? inside_duty : TURN_DUTY;
-          right_duty = turning_left ? TURN_DUTY : inside_duty;
-          if (corner) {
-            set_motor_duty(left_duty, right_duty);
-          } else {
-            swing_turn(turning_left);
-          }
+          float outside = corner ? TURN_DUTY : RECOVERY_OUTSIDE_DUTY;
+          float inside = corner ? -TURN_REVERSE_DUTY : RECOVERY_INSIDE_DUTY;
+          left_duty = turning_left ? inside : outside;
+          right_duty = turning_left ? outside : inside;
+          set_motor_duty(left_duty, right_duty);
         }
         last_drive_ms = now;
 
         /* Line PID and speed sampling restart cleanly after the junction. */
         line_error = 0.0f;
-        line_integral = 0.0f;
-        line_derivative_filtered = 0.0f;
-        previous_line_error_valid = false;
+        curve_pid_reset(&line_pid);
         previous_left_count = left_encoder_count;
         previous_right_count = right_encoder_count;
         last_encoder_ms = now;
@@ -253,51 +238,29 @@ int main(void)
                  ((uint32_t)(now - last_drive_ms) < MIXED_PATTERN_HOLD_MS)) {
         /* Part of a bar seen at an angle: keep the last drive for a moment so
          * the robot does not freeze on it. */
-        previous_line_error_valid = false;
+        line_pid.previous_error_valid = false;
       } else if (!line_valid || (junction.state == JUNCTION_STOPPED)) {
         /* Lost or ambiguous line: stop instead of driving blindly. */
         line_error = 0.0f;
         left_duty = 0.0f;
         right_duty = 0.0f;
-        left_encoder_correction = 0.0f;
-        right_encoder_correction = 0.0f;
-        left_integral = 0.0f;
-        right_integral = 0.0f;
-        line_integral = 0.0f;
-        line_derivative_filtered = 0.0f;
-        previous_line_error_valid = false;
+        curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
+        curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
+        curve_pid_reset(&line_pid);
         set_motor_duty(0.0f, 0.0f);
       } else {
         last_drive_ms = now;
-        line_error = line_position - 3.5f;
+        curve_output_t curve = curve_pid_step(
+            &line_pid, line_position, (float)CONTROL_PERIOD_MS / 1000.0f);
+        line_error = curve.error;
 
-        const float line_dt = (float)CONTROL_PERIOD_MS / 1000.0f;
-        float line_derivative = 0.0f;
+        float left_target = curve.left_target;
+        float right_target = curve.right_target;
 
-        line_integral = clamp_float(line_integral + line_error * line_dt,
-                                    -LINE_PID_INTEGRAL_LIMIT,
-                                    LINE_PID_INTEGRAL_LIMIT);
-
-        if (previous_line_error_valid) {
-          line_derivative = (line_error - previous_line_error) / line_dt;
+        if (!curve_encoder_trim_allowed(line_error)) {
+          curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
+          curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
         }
-        line_derivative_filtered += LINE_D_FILTER *
-            (line_derivative - line_derivative_filtered);
-
-        float steering = clamp_float(
-            (LINE_KP * line_error) +
-            (LINE_KI * line_integral) +
-            (LINE_KD * line_derivative_filtered),
-            -CORRECTION_LIMIT, CORRECTION_LIMIT);
-
-        previous_line_error = line_error;
-        previous_line_error_valid = true;
-
-        /* This is the proven Lab 12 motor steering direction. */
-        float left_target = clamp_float(BASE_DUTY + steering,
-                                        0.0f, MAX_DUTY);
-        float right_target = clamp_float(BASE_DUTY - steering,
-                                         0.0f, MAX_DUTY);
 
         uint32_t encoder_elapsed_ms = now - last_encoder_ms;
         if (encoder_elapsed_ms >= ENCODER_SAMPLE_PERIOD_MS) {
@@ -317,21 +280,25 @@ int main(void)
                            (RIGHT_ENCODER_COUNTS_PER_REV *
                             (float)encoder_elapsed_ms);
 
-          /* Encoder targets follow the IR-adjusted wheel duties. */
-          left_encoder_correction = encoder_pid_update(
-              ENCODER_TARGET_RPM * left_target / BASE_DUTY,
-              left_feedback, &left_integral, &left_previous_error,
-              &left_pid_ms);
-          right_encoder_correction = encoder_pid_update(
-              ENCODER_TARGET_RPM * right_target / BASE_DUTY,
-              right_feedback, &right_integral, &right_previous_error,
-              &right_pid_ms);
+          /* Encoder targets follow IR-adjusted wheel duties while near straight. */
+          curve_encoder_trim_update(
+              &left_enc, &left_encoder_correction, line_error,
+              left_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, left_feedback,
+              sample_dt_seconds(now, &left_pid_ms),
+              ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
+              ENCODER_PID_LIMIT);
+          curve_encoder_trim_update(
+              &right_enc, &right_encoder_correction, line_error,
+              right_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, right_feedback,
+              sample_dt_seconds(now, &right_pid_ms),
+              ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
+              ENCODER_PID_LIMIT);
         }
 
-        left_duty = clamp_float(left_target + left_encoder_correction,
-                                0.0f, MAX_DUTY);
-        right_duty = clamp_float(right_target + right_encoder_correction,
-                                 0.0f, MAX_DUTY);
+        left_duty = curve_clamp_float(left_target + left_encoder_correction,
+                                      0.0f, CURVE_MAX_DUTY);
+        right_duty = curve_clamp_float(right_target + right_encoder_correction,
+                                       0.0f, CURVE_MAX_DUTY);
         set_motor_duty(left_duty, right_duty);
 
         if ((uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
@@ -679,13 +646,6 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
   }
 }
 
-static float clamp_float(float value, float minimum, float maximum)
-{
-  if (value < minimum) return minimum;
-  if (value > maximum) return maximum;
-  return value;
-}
-
 static void read_ir_sensors(uint8_t sensors[8])
 {
   GPIO_PinState raw[8] = {
@@ -705,50 +665,20 @@ static void read_ir_sensors(uint8_t sensors[8])
   }
 }
 
-static bool calculate_line_position(const uint8_t sensors[8], float *position)
+static float sample_dt_seconds(uint32_t now, uint32_t *last_ms)
 {
-  uint8_t count = 0U;
-  uint8_t groups = 0U;
-  uint16_t sum = 0U;
-
-  for (uint8_t i = 0U; i < 8U; i++) {
-    if (sensors[i] == 0U) continue;
-    count++;
-    sum += i;
-    if ((i == 0U) || (sensors[i - 1U] == 0U)) groups++;
-  }
-
-  if ((count == 0U) || (count > 5U) || (groups != 1U)) return false;
-  *position = (float)sum / (float)count;
-  return true;
-}
-
-static float encoder_pid_update(float target, float feedback, float *integral,
-                                float *previous_error, uint32_t *last_ms)
-{
-  uint32_t now = HAL_GetTick();
-  float dt = (now == *last_ms) ? 0.01f :
-             (float)(now - *last_ms) / 1000.0f;
+  float dt = (now == *last_ms) ? 0.01f : (float)(now - *last_ms) / 1000.0f;
 
   *last_ms = now;
   if ((dt <= 0.0f) || (dt > 0.2f)) dt = 0.01f;
-
-  float error = target - feedback;
-  *integral = clamp_float(*integral + error * dt, -1000.0f, 1000.0f);
-  float derivative = (error - *previous_error) / dt;
-  *previous_error = error;
-
-  return clamp_float((ENCODER_PID_KP * error) +
-                     (ENCODER_PID_KI * *integral) +
-                     (ENCODER_PID_KD * derivative),
-                     -ENCODER_PID_LIMIT, ENCODER_PID_LIMIT);
+  return dt;
 }
 
 /* Signed duty: positive is forward, negative is reverse, zero coasts. */
 static void set_motor_duty(float left, float right)
 {
-  left = clamp_float(left, -MAX_DUTY, MAX_DUTY);
-  right = clamp_float(right, -MAX_DUTY, MAX_DUTY);
+  left = curve_clamp_float(left, -CURVE_MAX_DUTY, CURVE_MAX_DUTY);
+  right = curve_clamp_float(right, -CURVE_MAX_DUTY, CURVE_MAX_DUTY);
 
   float left_pwm = (left < 0.0f) ? -left : left;
   float right_pwm = (right < 0.0f) ? -right : right;
@@ -761,23 +691,6 @@ static void set_motor_duty(float left, float right)
                       MOT_IN2_GPIO_Port, MOT_IN2_Pin, left);
   set_wheel_direction(MOT_IN3_GPIO_Port, MOT_IN3_Pin,
                       MOT_IN4_GPIO_Port, MOT_IN4_Pin, right);
-}
-
-/* Line recovery: brake the inside wheel and drive the outside one. Full PWM
- * with both IN pins high is the brake state of the H-bridge. */
-static void swing_turn(bool turning_left)
-{
-  if (turning_left) {
-    set_motor_duty(0.0f, TURN_DUTY);
-    HAL_GPIO_WritePin(MOT_IN1_GPIO_Port, MOT_IN1_Pin, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(MOT_IN2_GPIO_Port, MOT_IN2_Pin, GPIO_PIN_SET);
-    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, (uint32_t)MAX_DUTY);
-  } else {
-    set_motor_duty(TURN_DUTY, 0.0f);
-    HAL_GPIO_WritePin(MOT_IN3_GPIO_Port, MOT_IN3_Pin, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(MOT_IN4_GPIO_Port, MOT_IN4_Pin, GPIO_PIN_SET);
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (uint32_t)MAX_DUTY);
-  }
 }
 
 static bool any_black(const uint8_t sensors[8])

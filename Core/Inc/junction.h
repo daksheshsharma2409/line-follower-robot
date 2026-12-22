@@ -5,7 +5,8 @@
 #include <stdint.h>
 
 /*
- * Junction logic for 90-degree corners and grid crossings.
+ * Junction logic for 90-degree corners, T-junctions, grid crossings, and
+ * soft rolling-arc line recovery.
  * No HAL calls in here, so it also builds and runs on a PC (see Tests/).
  *
  *   Array sees                Action
@@ -14,14 +15,14 @@
  *   both halves black         straight on if the line continues (grid, +),
  *                             otherwise turn towards JUNCTION_T_TURN
  *
- * If the line slips off one side of the array, the robot swings towards that
- * side until it is back. This also finishes a corner that was cut short.
+ * If the line slips off one side of the array, the robot swings softly in a
+ * forward arc towards that side until it is back.
  */
 
 /* ---- Tune these on the robot -------------------------------------------- */
 
 /* Samples (10 ms each) with only one half black before turning. Long enough to
- * tell a corner from a full crossing reached at a slight angle. */
+ * tell a corner or ~60-degree bend from a full crossing reached at an angle. */
 #define JUNCTION_HALF_SAMPLES         5U
 
 /* Encoder counts to drive past a full black bar before deciding that there is
@@ -44,9 +45,9 @@
 
 typedef enum {
   JUNCTION_FOLLOW = 0,   /* Normal PID line following. */
-  JUNCTION_CROSSING,     /* On or just past a bar: drive straight and decide. */
-  JUNCTION_TURN_LEFT,    /* Swing left until the new line is found. */
-  JUNCTION_TURN_RIGHT,   /* Swing right until the new line is found. */
+  JUNCTION_CROSSING,     /* On or just past a bar: confirm corner vs crossing. */
+  JUNCTION_TURN_LEFT,    /* Turn left (reverse-pivot on corner, soft arc on loss). */
+  JUNCTION_TURN_RIGHT,   /* Turn right (reverse-pivot on corner, soft arc on loss). */
   JUNCTION_STOPPED       /* Gave up: wait to be put back on a line. */
 } junction_state_t;
 

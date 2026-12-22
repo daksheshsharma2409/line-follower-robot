@@ -11,6 +11,28 @@ static bool all_black(const uint8_t sensors[8], uint8_t first, uint8_t count)
   return true;
 }
 
+static uint8_t count_black(const uint8_t sensors[8])
+{
+  uint8_t total = 0U;
+
+  for (uint8_t i = 0U; i < SENSOR_COUNT; i++) {
+    if (sensors[i] != 0U) total++;
+  }
+  return total;
+}
+
+static bool is_crossing_bar(const uint8_t sensors[8])
+{
+  uint8_t left_count = 0U;
+  uint8_t right_count = 0U;
+
+  for (uint8_t i = 0U; i < HALF_COUNT; i++) {
+    if (sensors[i] != 0U) left_count++;
+    if (sensors[HALF_COUNT + i] != 0U) right_count++;
+  }
+  return (left_count >= 3U) && (right_count >= 3U);
+}
+
 /* A single narrow line under the array, not just touching an outer sensor. */
 static bool line_ahead(const uint8_t sensors[8])
 {
@@ -81,8 +103,9 @@ static junction_t crossing_step(junction_t current, const uint8_t sensors[8],
                                 uint32_t now_ms, uint32_t travel)
 {
   junction_t next = current;
-  bool left_arm = all_black(sensors, 0U, HALF_COUNT);
-  bool right_arm = all_black(sensors, HALF_COUNT, HALF_COUNT);
+  bool crossing = is_crossing_bar(sensors);
+  bool left_arm = all_black(sensors, 0U, HALF_COUNT) || crossing;
+  bool right_arm = all_black(sensors, HALF_COUNT, HALF_COUNT) || crossing;
 
   if ((uint32_t)(now_ms - current.state_start_ms) >= JUNCTION_CROSSING_TIMEOUT_MS) {
     return enter(JUNCTION_STOPPED, now_ms, travel);
@@ -104,6 +127,13 @@ static junction_t crossing_step(junction_t current, const uint8_t sensors[8],
     return next;
   }
 
+  /* Wide trailing or gapped bar pattern: stay on crossing until it clears. */
+  if (count_black(sensors) > HALF_COUNT) {
+    next.ahead_samples = 0U;
+    next.bar_end_travel = travel;
+    return next;
+  }
+
   next.ahead_samples = line_ahead(sensors) ? count_up(current.ahead_samples) : 0U;
   if (next.ahead_samples >= JUNCTION_AHEAD_SAMPLES) {
     return enter(JUNCTION_FOLLOW, now_ms, travel);
@@ -120,14 +150,21 @@ static junction_t turn_step(junction_t current, const uint8_t sensors[8],
                             uint32_t now_ms, uint32_t travel)
 {
   uint32_t elapsed_ms = now_ms - current.state_start_ms;
-  /* The line sweeps in from the turning side. A corner turn runs until the
-   * line reaches the far side of centre, or it ends about 10 degrees short.
-   * Recovery (no minimum turn) is a small correction, so it stops earlier. */
   bool corner = current.turn_min_counts > 0U;
-  bool left_of_centre = (sensors[2] != 0U) || (sensors[3] != 0U);
-  bool right_of_centre = (sensors[4] != 0U) || (sensors[5] != 0U);
   bool turning_left = current.state == JUNCTION_TURN_LEFT;
-  bool found = (turning_left == corner) ? right_of_centre : left_of_centre;
+  bool found;
+
+  if (corner) {
+    /* Corner pivot turns until the new line sweeps across centre. */
+    bool left_of_centre = (sensors[2] != 0U) || (sensors[3] != 0U);
+    bool right_of_centre = (sensors[4] != 0U) || (sensors[5] != 0U);
+    found = turning_left ? right_of_centre : left_of_centre;
+  } else {
+    /* Soft rolling-arc recovery hands back as soon as S2..S4 or S5..S7 catch. */
+    found = turning_left ?
+        ((sensors[1] != 0U) || (sensors[2] != 0U) || (sensors[3] != 0U)) :
+        ((sensors[4] != 0U) || (sensors[5] != 0U) || (sensors[6] != 0U));
+  }
 
   if (elapsed_ms >= JUNCTION_TURN_TIMEOUT_MS) {
     return enter(JUNCTION_STOPPED, now_ms, travel);
@@ -141,8 +178,7 @@ static junction_t turn_step(junction_t current, const uint8_t sensors[8],
       ((uint32_t)(travel - current.turn_start_travel) >= current.turn_min_counts)) {
     junction_t next = enter(JUNCTION_FOLLOW, now_ms, travel);
     /* If the line slips away again, keep turning the same way. */
-    next.last_side = (current.state == JUNCTION_TURN_LEFT) ?
-        JUNCTION_SIDE_LEFT : JUNCTION_SIDE_RIGHT;
+    next.last_side = turning_left ? JUNCTION_SIDE_LEFT : JUNCTION_SIDE_RIGHT;
     next.last_side_ms = now_ms;
     return next;
   }
@@ -153,7 +189,8 @@ static junction_t follow_step(junction_t current, const uint8_t sensors[8],
                               uint32_t now_ms, uint32_t travel)
 {
   if (all_black(sensors, 0U, HALF_COUNT) ||
-      all_black(sensors, HALF_COUNT, HALF_COUNT)) {
+      all_black(sensors, HALF_COUNT, HALF_COUNT) ||
+      is_crossing_bar(sensors)) {
     return crossing_step(enter(JUNCTION_CROSSING, now_ms, travel),
                          sensors, now_ms, travel);
   }
