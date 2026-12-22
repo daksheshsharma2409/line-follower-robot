@@ -55,8 +55,10 @@
 #define CORRECTION_LIMIT               15.0f
 #define SENSOR_ACTIVE_LOW              0U
 
-/* Outside wheel duty in a 90-degree turn; the inside wheel is braked. */
+/* 90-degree turn: outside wheel forward, inside wheel in reverse. Too much
+ * reverse spins the robot before it reaches the new line. */
 #define TURN_DUTY                     85.0f
+#define TURN_REVERSE_DUTY             80.0f
 
 /* Keep driving this long through a mixed sensor pattern before stopping. */
 #define MIXED_PATTERN_HOLD_MS         200U
@@ -225,9 +227,16 @@ int main(void)
           set_motor_duty(left_duty, right_duty);
         } else {
           bool turning_left = junction.state == JUNCTION_TURN_LEFT;
-          left_duty = turning_left ? 0.0f : TURN_DUTY;
-          right_duty = turning_left ? TURN_DUTY : 0.0f;
-          swing_turn(turning_left);
+          /* Only corner turns have a minimum turn; line recovery does not. */
+          bool corner = junction.turn_min_counts > 0U;
+          float inside_duty = corner ? -TURN_REVERSE_DUTY : 0.0f;
+          left_duty = turning_left ? inside_duty : TURN_DUTY;
+          right_duty = turning_left ? TURN_DUTY : inside_duty;
+          if (corner) {
+            set_motor_duty(left_duty, right_duty);
+          } else {
+            swing_turn(turning_left);
+          }
         }
         last_drive_ms = now;
 
@@ -754,9 +763,8 @@ static void set_motor_duty(float left, float right)
                       MOT_IN4_GPIO_Port, MOT_IN4_Pin, right);
 }
 
-/* Brake the inside wheel and drive the outside one, so the robot turns on the
- * spot where it saw the corner. Full PWM with both IN pins high is the brake
- * state of the H-bridge. */
+/* Line recovery: brake the inside wheel and drive the outside one. Full PWM
+ * with both IN pins high is the brake state of the H-bridge. */
 static void swing_turn(bool turning_left)
 {
   if (turning_left) {

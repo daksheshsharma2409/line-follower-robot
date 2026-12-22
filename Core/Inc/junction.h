@@ -9,10 +9,10 @@
  * No HAL calls in here, so it also builds and runs on a PC (see Tests/).
  *
  *   Array sees                Action
- *   left half black           stop the left wheel and swing left at once
- *   right half black          stop the right wheel and swing right at once
+ *   left half black           reverse the left wheel and turn left
+ *   right half black          reverse the right wheel and turn right
  *   both halves black         straight on if the line continues (grid, +),
- *                             otherwise swing towards JUNCTION_T_TURN
+ *                             otherwise turn towards JUNCTION_T_TURN
  *
  * If the line slips off one side of the array, the robot swings towards that
  * side until it is back. This also finishes a corner that was cut short.
@@ -22,7 +22,7 @@
 
 /* Samples (10 ms each) with only one half black before turning. Long enough to
  * tell a corner from a full crossing reached at a slight angle. */
-#define JUNCTION_HALF_SAMPLES         3U
+#define JUNCTION_HALF_SAMPLES         5U
 
 /* Encoder counts to drive past a full black bar before deciding that there is
  * no line ahead (T-junction). */
