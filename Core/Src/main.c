@@ -19,6 +19,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "debug_uart.h"
+#include "junction.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -53,6 +54,12 @@
 #define MAX_DUTY                     100.0f
 #define CORRECTION_LIMIT               15.0f
 #define SENSOR_ACTIVE_LOW              0U
+
+/* Outside wheel duty in a 90-degree turn; the inside wheel is braked. */
+#define TURN_DUTY                     85.0f
+
+/* Keep driving this long through a mixed sensor pattern before stopping. */
+#define MIXED_PATTERN_HOLD_MS         200U
 
 /* Stable line-following PID values. */
 #define LINE_KP                         3.0f
@@ -96,7 +103,13 @@ static bool calculate_line_position(const uint8_t sensors[8], float *position);
 static float encoder_pid_update(float target, float feedback, float *integral,
                                 float *previous_error, uint32_t *last_ms);
 static void set_motor_duty(float left, float right);
-static void telemetry_task(const uint8_t sensors[8], bool line_valid,
+static void swing_turn(bool turning_left);
+static bool any_black(const uint8_t sensors[8]);
+static void set_wheel_direction(GPIO_TypeDef *forward_port, uint16_t forward_pin,
+                                GPIO_TypeDef *reverse_port, uint16_t reverse_pin,
+                                float duty);
+static void telemetry_task(const uint8_t sensors[8], junction_state_t junction,
+                           bool line_valid,
                            float position, float error, float left_feedback,
                            float right_feedback, float left_duty,
                            float right_duty, uint32_t left_count,
@@ -185,6 +198,9 @@ int main(void)
     static float right_encoder_correction = 0.0f;
     static float left_duty = 0.0f;
     static float right_duty = 0.0f;
+    /* Start stopped: motors stay off until a line is under the sensors. */
+    static junction_t junction = {.state = JUNCTION_STOPPED};
+    static uint32_t last_drive_ms = 0U;
     uint8_t sensors[8] = {0U};
     uint32_t now = HAL_GetTick();
 
@@ -194,7 +210,42 @@ int main(void)
 
       bool line_valid = calculate_line_position(sensors, &line_position);
 
-      if (!line_valid) {
+      junction = junction_step(junction, sensors, now,
+                               (left_encoder_count + right_encoder_count) / 2U);
+
+      if ((junction.state == JUNCTION_CROSSING) ||
+          (junction.state == JUNCTION_TURN_LEFT) ||
+          (junction.state == JUNCTION_TURN_RIGHT)) {
+        if (junction.state == JUNCTION_CROSSING) {
+          /* Straight on, keeping the last encoder trim for each wheel. */
+          left_duty = clamp_float(BASE_DUTY + left_encoder_correction,
+                                  0.0f, MAX_DUTY);
+          right_duty = clamp_float(BASE_DUTY + right_encoder_correction,
+                                   0.0f, MAX_DUTY);
+          set_motor_duty(left_duty, right_duty);
+        } else {
+          bool turning_left = junction.state == JUNCTION_TURN_LEFT;
+          left_duty = turning_left ? 0.0f : TURN_DUTY;
+          right_duty = turning_left ? TURN_DUTY : 0.0f;
+          swing_turn(turning_left);
+        }
+        last_drive_ms = now;
+
+        /* Line PID and speed sampling restart cleanly after the junction. */
+        line_error = 0.0f;
+        line_integral = 0.0f;
+        line_derivative_filtered = 0.0f;
+        previous_line_error_valid = false;
+        previous_left_count = left_encoder_count;
+        previous_right_count = right_encoder_count;
+        last_encoder_ms = now;
+      } else if (!line_valid && (junction.state == JUNCTION_FOLLOW) &&
+                 any_black(sensors) &&
+                 ((uint32_t)(now - last_drive_ms) < MIXED_PATTERN_HOLD_MS)) {
+        /* Part of a bar seen at an angle: keep the last drive for a moment so
+         * the robot does not freeze on it. */
+        previous_line_error_valid = false;
+      } else if (!line_valid || (junction.state == JUNCTION_STOPPED)) {
         /* Lost or ambiguous line: stop instead of driving blindly. */
         line_error = 0.0f;
         left_duty = 0.0f;
@@ -208,6 +259,7 @@ int main(void)
         previous_line_error_valid = false;
         set_motor_duty(0.0f, 0.0f);
       } else {
+        last_drive_ms = now;
         line_error = line_position - 3.5f;
 
         const float line_dt = (float)CONTROL_PERIOD_MS / 1000.0f;
@@ -275,16 +327,17 @@ int main(void)
 
         if ((uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
           last_telemetry_ms = now;
-          telemetry_task(sensors, true, line_position, line_error,
+          telemetry_task(sensors, junction.state, true, line_position, line_error,
                          left_feedback, right_feedback, left_duty, right_duty,
                          left_encoder_count, right_encoder_count);
         }
       }
 
-      if (!line_valid &&
+      /* Not reported above: stopped, or handling a junction. */
+      if ((!line_valid || (junction.state != JUNCTION_FOLLOW)) &&
           (uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
         last_telemetry_ms = now;
-        telemetry_task(sensors, false, line_position, line_error,
+        telemetry_task(sensors, junction.state, line_valid, line_position, line_error,
                        left_feedback, right_feedback, left_duty, right_duty,
                        left_encoder_count, right_encoder_count);
       }
@@ -682,39 +735,77 @@ static float encoder_pid_update(float target, float feedback, float *integral,
                      -ENCODER_PID_LIMIT, ENCODER_PID_LIMIT);
 }
 
+/* Signed duty: positive is forward, negative is reverse, zero coasts. */
 static void set_motor_duty(float left, float right)
 {
-  left = clamp_float(left, 0.0f, MAX_DUTY);
-  right = clamp_float(right, 0.0f, MAX_DUTY);
+  left = clamp_float(left, -MAX_DUTY, MAX_DUTY);
+  right = clamp_float(right, -MAX_DUTY, MAX_DUTY);
 
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, (uint32_t)(left + 0.5f));
-  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (uint32_t)(right + 0.5f));
+  float left_pwm = (left < 0.0f) ? -left : left;
+  float right_pwm = (right < 0.0f) ? -right : right;
 
-  if ((left == 0.0f) && (right == 0.0f)) {
-    HAL_GPIO_WritePin(MOT_IN1_GPIO_Port, MOT_IN1_Pin, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(MOT_IN2_GPIO_Port, MOT_IN2_Pin, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(MOT_IN3_GPIO_Port, MOT_IN3_Pin, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(MOT_IN4_GPIO_Port, MOT_IN4_Pin, GPIO_PIN_RESET);
-  } else {
-    /* Same forward direction as the working Lab 12 code. */
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, (uint32_t)(left_pwm + 0.5f));
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (uint32_t)(right_pwm + 0.5f));
+
+  /* IN1/IN2 = left motor (PWM PA7), IN3/IN4 = right motor (PWM PB10). */
+  set_wheel_direction(MOT_IN1_GPIO_Port, MOT_IN1_Pin,
+                      MOT_IN2_GPIO_Port, MOT_IN2_Pin, left);
+  set_wheel_direction(MOT_IN3_GPIO_Port, MOT_IN3_Pin,
+                      MOT_IN4_GPIO_Port, MOT_IN4_Pin, right);
+}
+
+/* Brake the inside wheel and drive the outside one, so the robot turns on the
+ * spot where it saw the corner. Full PWM with both IN pins high is the brake
+ * state of the H-bridge. */
+static void swing_turn(bool turning_left)
+{
+  if (turning_left) {
+    set_motor_duty(0.0f, TURN_DUTY);
     HAL_GPIO_WritePin(MOT_IN1_GPIO_Port, MOT_IN1_Pin, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(MOT_IN2_GPIO_Port, MOT_IN2_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(MOT_IN2_GPIO_Port, MOT_IN2_Pin, GPIO_PIN_SET);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, (uint32_t)MAX_DUTY);
+  } else {
+    set_motor_duty(TURN_DUTY, 0.0f);
     HAL_GPIO_WritePin(MOT_IN3_GPIO_Port, MOT_IN3_Pin, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(MOT_IN4_GPIO_Port, MOT_IN4_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(MOT_IN4_GPIO_Port, MOT_IN4_Pin, GPIO_PIN_SET);
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (uint32_t)MAX_DUTY);
   }
 }
 
-static void telemetry_task(const uint8_t sensors[8], bool line_valid,
+static bool any_black(const uint8_t sensors[8])
+{
+  for (uint8_t i = 0U; i < 8U; i++) {
+    if (sensors[i] != 0U) return true;
+  }
+  return false;
+}
+
+static void set_wheel_direction(GPIO_TypeDef *forward_port, uint16_t forward_pin,
+                                GPIO_TypeDef *reverse_port, uint16_t reverse_pin,
+                                float duty)
+{
+  HAL_GPIO_WritePin(forward_port, forward_pin,
+                    (duty > 0.0f) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(reverse_port, reverse_pin,
+                    (duty < 0.0f) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void telemetry_task(const uint8_t sensors[8], junction_state_t junction,
+                           bool line_valid,
                            float position, float error, float left_feedback,
                            float right_feedback, float left_duty,
                            float right_duty, uint32_t left_count,
                            uint32_t right_count)
 {
+  /* F=follow, C=crossing, L/R=turning, S=stopped. */
+  static const char state_letters[] = "FCLRS";
+
   debug_uart_printf(
-      "S:%u%u%u%u%u%u%u%u %c p%.1f e%.1f L%.0f R%.0f | "
+      "S:%u%u%u%u%u%u%u%u %c%c p%.1f e%.1f L%.0f R%.0f | "
       "EA%.0f EB%.0f CL%lu CR%lu\r\n",
       sensors[0], sensors[1], sensors[2], sensors[3], sensors[4], sensors[5],
-      sensors[6], sensors[7], line_valid ? 'V' : 'X', position, error,
+      sensors[6], sensors[7], state_letters[junction],
+      line_valid ? 'V' : 'X', position, error,
       left_duty, right_duty, left_feedback, right_feedback,
       (unsigned long)left_count, (unsigned long)right_count);
 }
