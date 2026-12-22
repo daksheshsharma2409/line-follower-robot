@@ -3,6 +3,16 @@
 #define SENSOR_COUNT 8U
 #define HALF_COUNT   4U
 
+static uint8_t count_black(const uint8_t sensors[8])
+{
+  uint8_t total = 0U;
+
+  for (uint8_t i = 0U; i < SENSOR_COUNT; i++) {
+    if (sensors[i] != 0U) total++;
+  }
+  return total;
+}
+
 /* Crossing bars light at least 3 sensors on each half simultaneously, whereas
  * steep single-sided curves up to ~60 degrees stay concentrated on one side. */
 static bool is_crossing_bar(const uint8_t sensors[8])
@@ -80,7 +90,7 @@ static junction_t crossing_step(junction_t current, const uint8_t sensors[8],
     return enter(JUNCTION_STOPPED, now_ms, travel);
   }
 
-  if (is_crossing_bar(sensors)) {
+  if (is_crossing_bar(sensors) || (count_black(sensors) > HALF_COUNT)) {
     next.ahead_samples = 0U;
     next.bar_end_travel = travel;
     return next;

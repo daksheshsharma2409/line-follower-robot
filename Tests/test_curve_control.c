@@ -93,6 +93,25 @@ int main(void)
         near(state.integral, 0.0f) && near(state.previous_error, 0.0f) &&
         near(state.derivative_filtered, 0.0f) && !state.previous_error_valid);
 
+  /* Encoder trim is active when near straight, cleared on curves to avoid windup/skew. */
+  check("encoder trim allowed within 1 sensor of center",
+        curve_encoder_trim_allowed(0.0f) && curve_encoder_trim_allowed(-1.0f) &&
+        curve_encoder_trim_allowed(1.0f) && !curve_encoder_trim_allowed(-1.5f) &&
+        !curve_encoder_trim_allowed(2.0f));
+
+  curve_encoder_state_t enc = {0};
+  float trim = 0.0f;
+  curve_encoder_trim_update(&enc, &trim, 0.5f, 85.0f, 85.0f, 120.0f, 100.0f,
+                            0.1f, 0.020f, 0.010f, 0.0f, 35.0f);
+  check("straight mismatch produces positive encoder trim and integral",
+        (trim > 0.0f) && (enc.integral > 0.0f));
+
+  curve_encoder_trim_update(&enc, &trim, -3.5f, 15.0f, 85.0f, 120.0f, 120.0f,
+                            0.1f, 0.020f, 0.010f, 0.0f, 35.0f);
+  check("curve clears encoder trim and integral so crossings start straight",
+        near(trim, 0.0f) && near(enc.integral, 0.0f) &&
+        near(enc.previous_error, 0.0f));
+
   printf("%d failure(s)\n", failures);
   return failures == 0 ? 0 : 1;
 }

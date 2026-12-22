@@ -90,8 +90,7 @@ static void MX_USART1_UART_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
 static void read_ir_sensors(uint8_t sensors[8]);
-static float encoder_pid_update(float target, float feedback, float *integral,
-                                float *previous_error, uint32_t *last_ms);
+static float sample_dt_seconds(uint32_t now, uint32_t *last_ms);
 static void set_motor_duty(float left, float right);
 static bool any_black(const uint8_t sensors[8]);
 static void set_wheel_direction(GPIO_TypeDef *forward_port, uint16_t forward_pin,
@@ -171,10 +170,8 @@ int main(void)
     static uint32_t previous_right_count = 0U;
     static uint32_t left_pid_ms = 0U;
     static uint32_t right_pid_ms = 0U;
-    static float left_integral = 0.0f;
-    static float right_integral = 0.0f;
-    static float left_previous_error = 0.0f;
-    static float right_previous_error = 0.0f;
+    static curve_encoder_state_t left_enc = {0};
+    static curve_encoder_state_t right_enc = {0};
     static curve_pid_state_t line_pid = {0};
     static float line_position = 3.5f;
     static float line_error = 0.0f;
@@ -234,10 +231,8 @@ int main(void)
         line_error = 0.0f;
         left_duty = 0.0f;
         right_duty = 0.0f;
-        left_encoder_correction = 0.0f;
-        right_encoder_correction = 0.0f;
-        left_integral = 0.0f;
-        right_integral = 0.0f;
+        curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
+        curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
         curve_pid_reset(&line_pid);
         set_motor_duty(0.0f, 0.0f);
       } else {
@@ -248,6 +243,11 @@ int main(void)
 
         float left_target = curve.left_target;
         float right_target = curve.right_target;
+
+        if (!curve_encoder_trim_allowed(line_error)) {
+          curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
+          curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
+        }
 
         uint32_t encoder_elapsed_ms = now - last_encoder_ms;
         if (encoder_elapsed_ms >= ENCODER_SAMPLE_PERIOD_MS) {
@@ -267,15 +267,19 @@ int main(void)
                            (RIGHT_ENCODER_COUNTS_PER_REV *
                             (float)encoder_elapsed_ms);
 
-          /* Encoder targets follow the IR-adjusted wheel duties. */
-          left_encoder_correction = encoder_pid_update(
-              ENCODER_TARGET_RPM * left_target / CURVE_BASE_DUTY,
-              left_feedback, &left_integral, &left_previous_error,
-              &left_pid_ms);
-          right_encoder_correction = encoder_pid_update(
-              ENCODER_TARGET_RPM * right_target / CURVE_BASE_DUTY,
-              right_feedback, &right_integral, &right_previous_error,
-              &right_pid_ms);
+          /* Encoder targets follow IR-adjusted wheel duties while near straight. */
+          curve_encoder_trim_update(
+              &left_enc, &left_encoder_correction, line_error,
+              left_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, left_feedback,
+              sample_dt_seconds(now, &left_pid_ms),
+              ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
+              ENCODER_PID_LIMIT);
+          curve_encoder_trim_update(
+              &right_enc, &right_encoder_correction, line_error,
+              right_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, right_feedback,
+              sample_dt_seconds(now, &right_pid_ms),
+              ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
+              ENCODER_PID_LIMIT);
         }
 
         left_duty = curve_clamp_float(left_target + left_encoder_correction,
@@ -648,25 +652,13 @@ static void read_ir_sensors(uint8_t sensors[8])
   }
 }
 
-static float encoder_pid_update(float target, float feedback, float *integral,
-                                float *previous_error, uint32_t *last_ms)
+static float sample_dt_seconds(uint32_t now, uint32_t *last_ms)
 {
-  uint32_t now = HAL_GetTick();
-  float dt = (now == *last_ms) ? 0.01f :
-             (float)(now - *last_ms) / 1000.0f;
+  float dt = (now == *last_ms) ? 0.01f : (float)(now - *last_ms) / 1000.0f;
 
   *last_ms = now;
   if ((dt <= 0.0f) || (dt > 0.2f)) dt = 0.01f;
-
-  float error = target - feedback;
-  *integral = curve_clamp_float(*integral + error * dt, -1000.0f, 1000.0f);
-  float derivative = (error - *previous_error) / dt;
-  *previous_error = error;
-
-  return curve_clamp_float((ENCODER_PID_KP * error) +
-                           (ENCODER_PID_KI * *integral) +
-                           (ENCODER_PID_KD * derivative),
-                           -ENCODER_PID_LIMIT, ENCODER_PID_LIMIT);
+  return dt;
 }
 
 /* Signed duty: positive is forward, negative is reverse, zero coasts. */

@@ -83,6 +83,16 @@ int main(void)
   rig = feed(rig, "00011000", JUNCTION_AHEAD_SAMPLES, 1U);
   expect("skewed crossing returns to follow", rig, JUNCTION_FOLLOW);
 
+  /* Skewed trailing bar edge stays in crossing until bar clears, then follows. */
+  rig = feed((rig_t){0}, "11111000", 2U, 1U);
+  rig = feed(rig, "11111110", 1U, 1U);
+  rig = feed(rig, "00111111", 2U, 1U);
+  rig = feed(rig, "00011111", 2U, 1U);
+  expect("skewed crossing stays in crossing through trailing bar",
+         rig, JUNCTION_CROSSING);
+  rig = feed(rig, "00011000", JUNCTION_AHEAD_SAMPLES, 1U);
+  expect("skewed trailing crossing returns to follow", rig, JUNCTION_FOLLOW);
+
   /* Dead-end bar with no line ahead stops instead of turning 90 degrees. */
   expect("dead-end crossing stops", past_bar("11111111", "00000000"),
          JUNCTION_STOPPED);
